@@ -1,366 +1,186 @@
 //+------------------------------------------------------------------+
-//| VANTA QUICKSCALPER V1.20                                         |
-//| DEMO ONLY | XAUUSD / broker gold symbol | EMA pullback            |
+//| VANTA QUICKSCALPER V2.00 - DEMO ONLY - M1 dual-stop breakout     |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.20"
-#property description "VANTA QUICKSCALPER - demo-only EMA pullback EA"
-
+#property version "2.00"
+#property description "VANTA demo-only M1 dual pending breakout EA"
 #include <Trade/Trade.mqh>
 CTrade trade;
 
-//--- Execution and basket settings
-input double LotSize              = 0.01;
-input int    MaxEntries            = 4;
-input ulong  MagicNumber           = 27122026;
+input double LotSize=0.01;
+input ulong MagicNumber=27122026;
+input int EntryBufferPoints=30;
+input int PendingExpiryBars=3;
+input double StopLossDistance=3.0;       // Gold price units
+input double TrailActivationMoney=2.0;   // Account currency
+input double TrailDistanceMoney=1.0;     // Account currency
+input double MaxDailyLossMoney=10.0;     // Account-wide equity drawdown
+input int MaxSpreadPoints=100;
+input int SlippagePoints=30;
+datetime lastBar=0;
 
-//--- Signal settings
-input ENUM_TIMEFRAMES SignalTimeframe = PERIOD_M5;
-input int    FastEMA               = 20;
-input int    SlowEMA               = 50;
-input int    RSIPeriod              = 14;
-
-//--- Protection settings (price distances, account-currency targets)
-input double StopLossDistance      = 3.0;
-input double TakeProfitDistance    = 4.0;
-input double ProfitTargetMoney     = 2.0;
-input double MaxDailyLossMoney     = 10.0;
-input int    MaxSpreadPoints       = 100;
-input int    SlippagePoints        = 30;
-
-//--- Indicator handles and bar tracking
-int fastHandle = INVALID_HANDLE;
-int slowHandle = INVALID_HANDLE;
-int rsiHandle  = INVALID_HANDLE;
-datetime lastBar = 0;
-
-//+------------------------------------------------------------------+
-//| Persistent daily lock/equity keys                                |
-//+------------------------------------------------------------------+
-string DailyKey(const bool lockKey)
+string DailyKey(bool lockKey)
 {
-   MqlDateTime dt;
-   TimeToStruct(TimeCurrent(), dt);
-   return StringFormat("VANTA_%I64d_%I64u_%04d%02d%02d_%s",
-      AccountInfoInteger(ACCOUNT_LOGIN), MagicNumber,
-      dt.year, dt.mon, dt.day, lockKey ? "LOCK" : "EQUITY");
+ MqlDateTime dt; TimeToStruct(TimeCurrent(),dt);
+ return StringFormat("VANTA_%I64d_%I64u_%04d%02d%02d_%s",
+  AccountInfoInteger(ACCOUNT_LOGIN),MagicNumber,dt.year,dt.mon,dt.day,lockKey?"LOCK":"EQUITY");
 }
-
-//+------------------------------------------------------------------+
-//| Count this EA's positions on the attached symbol                 |
-//+------------------------------------------------------------------+
-int CountPositions()
-{
-   int count = 0;
-   for(int i = PositionsTotal() - 1; i >= 0; --i)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
-         PositionGetInteger(POSITION_MAGIC) == (long)MagicNumber)
-         ++count;
-   }
-   return count;
-}
-
-//+------------------------------------------------------------------+
-//| Return the open basket direction: 1 buy, -1 sell, 0 empty/mixed  |
-//+------------------------------------------------------------------+
-int BasketDirection()
-{
-   int direction = 0;
-   for(int i = PositionsTotal() - 1; i >= 0; --i)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol ||
-         PositionGetInteger(POSITION_MAGIC) != (long)MagicNumber)
-         continue;
-
-      int current = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
-      if(direction == 0) direction = current;
-      else if(direction != current) return 0;
-   }
-   return direction;
-}
-
-//+------------------------------------------------------------------+
-//| Floating basket P/L (profit + swap; broker commission may differ) |
-//+------------------------------------------------------------------+
-double FloatingProfit()
-{
-   double total = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; --i)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
-         PositionGetInteger(POSITION_MAGIC) == (long)MagicNumber)
-      {
-         total += PositionGetDouble(POSITION_PROFIT);
-         total += PositionGetDouble(POSITION_SWAP);
-      }
-   }
-   return total;
-}
-
-//+------------------------------------------------------------------+
-//| Close only this EA's positions on the attached symbol            |
-//+------------------------------------------------------------------+
-bool CloseAllPositions()
-{
-   bool allClosed = true;
-   for(int i = PositionsTotal() - 1; i >= 0; --i)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol ||
-         PositionGetInteger(POSITION_MAGIC) != (long)MagicNumber)
-         continue;
-
-      bool requestOK = trade.PositionClose(ticket);
-      uint retcode = trade.ResultRetcode();
-      if(!requestOK || (retcode != TRADE_RETCODE_DONE &&
-                        retcode != TRADE_RETCODE_DONE_PARTIAL))
-      {
-         allClosed = false;
-         Print("VANTA close failed for #", ticket, ": ",
-               trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-      }
-   }
-   return allClosed;
-}
-
-//+------------------------------------------------------------------+
-//| Daily equity-loss lock (account-wide, includes other open trades) |
-//+------------------------------------------------------------------+
 bool DailyLossReached()
 {
-   string equityKey = DailyKey(false);
-   string lockKey   = DailyKey(true);
-
-   if(GlobalVariableCheck(lockKey)) return true;
-
-   if(!GlobalVariableCheck(equityKey))
-      GlobalVariableSet(equityKey, AccountInfoDouble(ACCOUNT_EQUITY));
-
-   double startEquity = GlobalVariableGet(equityKey);
-   double loss = startEquity - AccountInfoDouble(ACCOUNT_EQUITY);
-
-   if(loss >= MaxDailyLossMoney)
-   {
-      GlobalVariableSet(lockKey, 1.0);
-      Print("VANTA daily equity-loss limit reached. New entries locked for today.");
-      return true;
-   }
-   return false;
+ string e=DailyKey(false),l=DailyKey(true);
+ if(GlobalVariableCheck(l)) return true;
+ if(!GlobalVariableCheck(e)) GlobalVariableSet(e,AccountInfoDouble(ACCOUNT_EQUITY));
+ if(GlobalVariableGet(e)-AccountInfoDouble(ACCOUNT_EQUITY)>=MaxDailyLossMoney)
+ { GlobalVariableSet(l,1.0); Print("VANTA daily loss lock engaged."); return true; }
+ return false;
 }
-
-//+------------------------------------------------------------------+
-//| New-bar gate                                                     |
-//+------------------------------------------------------------------+
-bool IsNewBar()
+bool IsNewM1Bar()
 {
-   datetime barTime = iTime(_Symbol, SignalTimeframe, 0);
-   if(barTime == 0 || barTime == lastBar) return false;
-   lastBar = barTime;
-   return true;
+ datetime t=iTime(_Symbol,PERIOD_M1,0);
+ if(t==0 || t==lastBar) return false; lastBar=t; return true;
 }
-
-//+------------------------------------------------------------------+
-//| Broker volume validation                                         |
-//+------------------------------------------------------------------+
 double ValidLotSize()
 {
-   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
-   double step   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if(step <= 0.0 || LotSize < minLot || LotSize > maxLot) return 0.0;
-
-   double volume = MathFloor(LotSize / step + 1e-8) * step;
-   int digits = 2;
-   if(step >= 1.0) digits = 0;
-   else if(step >= 0.1) digits = 1;
-   else if(step >= 0.01) digits = 2;
-   else if(step >= 0.001) digits = 3;
-   else digits = 4;
-   return NormalizeDouble(volume, digits);
+ double mn=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN),mx=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
+ double st=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+ if(st<=0 || LotSize<mn || LotSize>mx) return 0;
+ double v=MathFloor(LotSize/st+1e-8)*st;
+ int d=(st>=1?0:(st>=0.1?1:(st>=0.01?2:(st>=0.001?3:4))));
+ return NormalizeDouble(v,d);
 }
-
-//+------------------------------------------------------------------+
-//| Verify server execution, not just local request validation        |
-//+------------------------------------------------------------------+
-bool TradeRequestSucceeded(const bool requestOK)
+bool RequestOK(bool ok)
 {
-   uint code = trade.ResultRetcode();
-   bool done = (code == TRADE_RETCODE_DONE ||
-                code == TRADE_RETCODE_DONE_PARTIAL ||
-                code == TRADE_RETCODE_PLACED);
-   if(!requestOK || !done)
-   {
-      Print("VANTA trade request failed: ", code, " ",
-            trade.ResultRetcodeDescription());
-      return false;
-   }
-   return true;
+ uint rc=trade.ResultRetcode();
+ if(!ok || (rc!=TRADE_RETCODE_DONE && rc!=TRADE_RETCODE_DONE_PARTIAL && rc!=TRADE_RETCODE_PLACED))
+ { Print("VANTA request failed: ",rc," ",trade.ResultRetcodeDescription()); return false; }
+ return true;
 }
-
-//+------------------------------------------------------------------+
-//| Open BUY                                                         |
-//+------------------------------------------------------------------+
-void OpenBuy()
+int CountPositions()
 {
-   double lot = ValidLotSize();
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   if(lot <= 0.0 || ask <= 0.0) return;
-
-   double sl = NormalizeDouble(ask - StopLossDistance, _Digits);
-   double tp = NormalizeDouble(ask + TakeProfitDistance, _Digits);
-   TradeRequestSucceeded(trade.Buy(lot, _Symbol, 0.0, sl, tp, "VANTA BUY"));
+ int n=0;
+ for(int i=PositionsTotal()-1;i>=0;--i)
+ {
+  ulong t=PositionGetTicket(i); if(!t) continue;
+  if(PositionGetString(POSITION_SYMBOL)==_Symbol && PositionGetInteger(POSITION_MAGIC)==(long)MagicNumber) n++;
+ }
+ return n;
 }
-
-//+------------------------------------------------------------------+
-//| Open SELL                                                        |
-//+------------------------------------------------------------------+
-void OpenSell()
+int CountPending()
 {
-   double lot = ValidLotSize();
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   if(lot <= 0.0 || bid <= 0.0) return;
-
-   double sl = NormalizeDouble(bid + StopLossDistance, _Digits);
-   double tp = NormalizeDouble(bid - TakeProfitDistance, _Digits);
-   TradeRequestSucceeded(trade.Sell(lot, _Symbol, 0.0, sl, tp, "VANTA SELL"));
+ int n=0;
+ for(int i=OrdersTotal()-1;i>=0;--i)
+ {
+  ulong t=OrderGetTicket(i); if(!t) continue;
+  if(OrderGetString(ORDER_SYMBOL)!=_Symbol || OrderGetInteger(ORDER_MAGIC)!=(long)MagicNumber) continue;
+  ENUM_ORDER_TYPE ty=(ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+  if(ty==ORDER_TYPE_BUY_STOP || ty==ORDER_TYPE_SELL_STOP) n++;
+ }
+ return n;
 }
-
-//+------------------------------------------------------------------+
-//| Initialization                                                   |
-//+------------------------------------------------------------------+
+void CancelPending()
+{
+ for(int i=OrdersTotal()-1;i>=0;--i)
+ {
+  ulong t=OrderGetTicket(i); if(!t) continue;
+  if(OrderGetString(ORDER_SYMBOL)!=_Symbol || OrderGetInteger(ORDER_MAGIC)!=(long)MagicNumber) continue;
+  ENUM_ORDER_TYPE ty=(ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+  if(ty==ORDER_TYPE_BUY_STOP || ty==ORDER_TYPE_SELL_STOP)
+   if(!trade.OrderDelete(t) || trade.ResultRetcode()!=TRADE_RETCODE_DONE)
+    Print("VANTA pending cancel failed #",t,": ",trade.ResultRetcodeDescription());
+ }
+}
+void ClosePositions()
+{
+ for(int i=PositionsTotal()-1;i>=0;--i)
+ {
+  ulong t=PositionGetTicket(i); if(!t) continue;
+  if(PositionGetString(POSITION_SYMBOL)!=_Symbol || PositionGetInteger(POSITION_MAGIC)!=(long)MagicNumber) continue;
+  if(!trade.PositionClose(t) || (trade.ResultRetcode()!=TRADE_RETCODE_DONE && trade.ResultRetcode()!=TRADE_RETCODE_DONE_PARTIAL))
+   Print("VANTA close failed #",t,": ",trade.ResultRetcodeDescription());
+ }
+}
+double MoneyToPrice(double money,double volume)
+{
+ double ts=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+ double tv=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_VALUE);
+ if(ts<=0 || tv<=0 || volume<=0) return 0;
+ return money/((tv/ts)*volume);
+}
+void ManagePosition()
+{
+ int positions=CountPositions();
+ if(positions>0) CancelPending(); // first triggered side wins
+ double point=SymbolInfoDouble(_Symbol,SYMBOL_POINT),tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+ double bid=SymbolInfoDouble(_Symbol,SYMBOL_BID),ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+ if(point<=0 || tick<=0 || bid<=0 || ask<=0) return;
+ double minGap=MathMax((int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL),
+                       (int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_FREEZE_LEVEL))*point;
+ for(int i=PositionsTotal()-1;i>=0;--i)
+ {
+  ulong t=PositionGetTicket(i); if(!t) continue;
+  if(PositionGetString(POSITION_SYMBOL)!=_Symbol || PositionGetInteger(POSITION_MAGIC)!=(long)MagicNumber) continue;
+  double pnl=PositionGetDouble(POSITION_PROFIT)+PositionGetDouble(POSITION_SWAP);
+  if(pnl<TrailActivationMoney) continue;
+  ENUM_POSITION_TYPE ty=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+  double vol=PositionGetDouble(POSITION_VOLUME),oldSL=PositionGetDouble(POSITION_SL),tp=PositionGetDouble(POSITION_TP);
+  double gap=MoneyToPrice(TrailDistanceMoney,vol); if(gap<=0) continue;
+  double sl=0; bool improve=false;
+  if(ty==POSITION_TYPE_BUY)
+  {
+   sl=MathFloor((bid-MathMax(gap,minGap))/tick)*tick; sl=NormalizeDouble(sl,_Digits);
+   improve=(oldSL==0 || sl>oldSL+tick*0.5);
+  }
+  else
+  {
+   sl=MathCeil((ask+MathMax(gap,minGap))/tick)*tick; sl=NormalizeDouble(sl,_Digits);
+   improve=(oldSL==0 || sl<oldSL-tick*0.5);
+  }
+  if(improve && !trade.PositionModify(t,sl,tp))
+   Print("VANTA trailing update failed #",t,": ",trade.ResultRetcodeDescription());
+ }
+}
+void PlaceDualStops()
+{
+ double vol=ValidLotSize(),pt=SymbolInfoDouble(_Symbol,SYMBOL_POINT),tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+ double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK),bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+ if(vol<=0 || pt<=0 || tick<=0 || ask<=0 || bid<=0) return;
+ MqlRates r[]; ArraySetAsSeries(r,true);
+ if(CopyRates(_Symbol,PERIOD_M1,0,2,r)<2) return;
+ double minGap=((int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)+1)*pt;
+ double buy=MathMax(r[1].high+EntryBufferPoints*pt,ask+minGap);
+ double sell=MathMin(r[1].low-EntryBufferPoints*pt,bid-minGap);
+ buy=NormalizeDouble(MathCeil(buy/tick)*tick,_Digits);
+ sell=NormalizeDouble(MathFloor(sell/tick)*tick,_Digits);
+ double bsl=NormalizeDouble(buy-StopLossDistance,_Digits),ssl=NormalizeDouble(sell+StopLossDistance,_Digits);
+ datetime expiry=TimeCurrent()+PendingExpiryBars*PeriodSeconds(PERIOD_M1);
+ bool b=trade.BuyStop(vol,buy,_Symbol,bsl,0.0,ORDER_TIME_SPECIFIED,expiry,"VANTA BUY STOP");
+ RequestOK(b);
+ bool s=trade.SellStop(vol,sell,_Symbol,ssl,0.0,ORDER_TIME_SPECIFIED,expiry,"VANTA SELL STOP");
+ RequestOK(s);
+ Print("VANTA dual stop orders submitted. Buy=",b," Sell=",s);
+}
 int OnInit()
 {
-   // Hard safety lock: this build refuses real-money accounts.
-   if(AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL)
-   {
-      Print("VANTA DEMO-ONLY BUILD: real-money accounts are blocked.");
-      return INIT_FAILED;
-   }
-
-   if(LotSize <= 0.0 || MaxEntries < 1 || MaxEntries > 4 ||
-      StopLossDistance <= 0.0 || TakeProfitDistance <= 0.0 ||
-      ProfitTargetMoney <= 0.0 || MaxDailyLossMoney <= 0.0 ||
-      FastEMA <= 0 || SlowEMA <= 0 || FastEMA >= SlowEMA ||
-      RSIPeriod <= 0 || MaxSpreadPoints <= 0 || SlippagePoints < 0)
-   {
-      Print("Invalid VANTA input settings.");
-      return INIT_PARAMETERS_INCORRECT;
-   }
-
-   // Four separate trades require a hedging account.
-   if(AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
-   {
-      Print("VANTA requires an MT5 hedging account for multiple entries.");
-      return INIT_FAILED;
-   }
-
-   if(ValidLotSize() <= 0.0)
-   {
-      Print("Lot size is not supported by this symbol.");
-      return INIT_PARAMETERS_INCORRECT;
-   }
-
-   trade.SetExpertMagicNumber(MagicNumber);
-   trade.SetDeviationInPoints(SlippagePoints);
-   trade.SetTypeFillingBySymbol(_Symbol);
-   trade.SetAsyncMode(false);
-
-   fastHandle = iMA(_Symbol, SignalTimeframe, FastEMA, 0, MODE_EMA, PRICE_CLOSE);
-   slowHandle = iMA(_Symbol, SignalTimeframe, SlowEMA, 0, MODE_EMA, PRICE_CLOSE);
-   rsiHandle  = iRSI(_Symbol, SignalTimeframe, RSIPeriod, PRICE_CLOSE);
-
-   if(fastHandle == INVALID_HANDLE || slowHandle == INVALID_HANDLE ||
-      rsiHandle == INVALID_HANDLE)
-   {
-      Print("VANTA indicator initialization failed.");
-      return INIT_FAILED;
-   }
-
-   Print("VANTA QUICKSCALPER V1.20 initialized on ", _Symbol,
-         ". DEMO ONLY. Max entries: ", MaxEntries);
-   return INIT_SUCCEEDED;
+ if(AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL)
+ { Print("VANTA DEMO-ONLY: real accounts are blocked."); return INIT_FAILED; }
+ if(LotSize<=0 || EntryBufferPoints<0 || PendingExpiryBars<1 || StopLossDistance<=0 ||
+    TrailActivationMoney<=0 || TrailDistanceMoney<=0 || MaxDailyLossMoney<=0 ||
+    MaxSpreadPoints<=0 || SlippagePoints<0) return INIT_PARAMETERS_INCORRECT;
+ if(ValidLotSize()<=0) { Print("Unsupported lot size for symbol."); return INIT_PARAMETERS_INCORRECT; }
+ trade.SetExpertMagicNumber(MagicNumber); trade.SetDeviationInPoints(SlippagePoints);
+ trade.SetTypeFillingBySymbol(_Symbol); trade.SetAsyncMode(false);
+ Print("VANTA QUICKSCALPER V2.00 DEMO initialized: M1 dual pending, max one position.");
+ return INIT_SUCCEEDED;
 }
-
-//+------------------------------------------------------------------+
-//| Main engine                                                      |
-//+------------------------------------------------------------------+
 void OnTick()
 {
-   int openCount = CountPositions();
-
-   // Manage basket target on every tick, not only when a new candle forms.
-   if(openCount > 0 && FloatingProfit() >= ProfitTargetMoney)
-   {
-      Print("VANTA basket target reached. Closing EA positions.");
-      CloseAllPositions();
-      return;
-   }
-
-   if(DailyLossReached())
-   {
-      if(openCount > 0) CloseAllPositions();
-      return;
-   }
-
-   if(!IsNewBar()) return;
-   if(openCount >= MaxEntries) return;
-
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   if(ask <= 0.0 || bid <= 0.0 || _Point <= 0.0) return;
-
-   if((ask - bid) / _Point > MaxSpreadPoints) return;
-
-   MqlRates rates[];
-   double fast[], slow[], rsi[];
-   ArraySetAsSeries(rates, true);
-   ArraySetAsSeries(fast, true);
-   ArraySetAsSeries(slow, true);
-   ArraySetAsSeries(rsi, true);
-
-   if(CopyRates(_Symbol, SignalTimeframe, 0, 3, rates) < 3) return;
-   if(CopyBuffer(fastHandle, 0, 0, 3, fast) < 3) return;
-   if(CopyBuffer(slowHandle, 0, 0, 3, slow) < 3) return;
-   if(CopyBuffer(rsiHandle, 0, 0, 3, rsi) < 3) return;
-
-   // Signals use the last fully closed candle (index 1).
-   bool buySignal = (fast[1] > slow[1] &&
-                     rates[1].low <= fast[1] &&
-                     rates[1].close > fast[1] &&
-                     rates[1].close > rates[1].open &&
-                     rsi[1] > 50.0);
-
-   bool sellSignal = (fast[1] < slow[1] &&
-                      rates[1].high >= fast[1] &&
-                      rates[1].close < fast[1] &&
-                      rates[1].close < rates[1].open &&
-                      rsi[1] < 50.0);
-
-   int direction = BasketDirection();
-
-   // Do not mix BUY and SELL positions inside the same basket.
-   if(buySignal && (openCount == 0 || direction == 1))
-      OpenBuy();
-   else if(sellSignal && (openCount == 0 || direction == -1))
-      OpenSell();
+ ManagePosition();
+ if(DailyLossReached()) { CancelPending(); ClosePositions(); return; }
+ if(CountPositions()>0) return;
+ double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK),bid=SymbolInfoDouble(_Symbol,SYMBOL_BID),pt=SymbolInfoDouble(_Symbol,SYMBOL_POINT);
+ if(ask<=0 || bid<=0 || pt<=0 || (ask-bid)/pt>MaxSpreadPoints) return;
+ if(CountPending()>0 || !IsNewM1Bar()) return;
+ PlaceDualStops();
 }
-
-//+------------------------------------------------------------------+
-//| Cleanup                                                          |
-//+------------------------------------------------------------------+
-void OnDeinit(const int reason)
-{
-   if(fastHandle != INVALID_HANDLE) IndicatorRelease(fastHandle);
-   if(slowHandle != INVALID_HANDLE) IndicatorRelease(slowHandle);
-   if(rsiHandle  != INVALID_HANDLE) IndicatorRelease(rsiHandle);
-   Print("VANTA QUICKSCALPER stopped. Reason: ", reason);
-}
+void OnDeinit(const int reason) { Print("VANTA QUICKSCALPER V2.00 stopped. Reason: ",reason); }
 //+------------------------------------------------------------------+
