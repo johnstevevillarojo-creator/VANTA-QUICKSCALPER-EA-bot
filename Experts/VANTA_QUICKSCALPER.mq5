@@ -172,6 +172,19 @@ int OnInit()
  Print("VANTA QUICKSCALPER V2.00 DEMO initialized: M1 dual pending, max one position.");
  return INIT_SUCCEEDED;
 }
+// React to a fill event immediately and request cancellation of the sibling order.
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+ if(trans.type!=TRADE_TRANSACTION_DEAL_ADD || trans.deal==0) return;
+ if(!HistoryDealSelect(trans.deal)) return;
+ if(HistoryDealGetString(trans.deal,DEAL_SYMBOL)!=_Symbol) return;
+ if(HistoryDealGetInteger(trans.deal,DEAL_MAGIC)!=(long)MagicNumber) return;
+ ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(trans.deal,DEAL_ENTRY);
+ if(entry==DEAL_ENTRY_IN || entry==DEAL_ENTRY_INOUT) CancelPending();
+}
+
 void OnTick()
 {
  ManagePosition();
